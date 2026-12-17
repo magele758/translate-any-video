@@ -54,17 +54,9 @@ WINDOW_SAMPLES = int(TARGET_SR * WINDOW_SEC)
 MIN_WINDOW_SAMPLES = int(TARGET_SR * MIN_WINDOW_SEC)
 MAX_BUFFER_SAMPLES = int(TARGET_SR * MAX_BUFFER_SEC)
 
-
-@dataclass
-class StreamState:
-    client_sr: int = TARGET_SR
-    audio_buffer: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int16))
-    samples_since_emit: int = 0
-    silence_duration_sec: float = 0.0
-    last_partial_en: str = ""
-    last_partial_zh: str = ""
-    last_final_en: str = ""
-    inference_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=1))
+MAX_CUE_OVERLAP_MS = 200
+STABLE_MARGIN_MS = 800
+_MIN_CUE_MS = 40
 
 
 def resample_to_16k(audio_int16: np.ndarray, orig_sr: int) -> np.ndarray:
@@ -103,6 +95,281 @@ def frame_rms(audio: np.ndarray) -> float:
         return 0.0
     audio_float = audio.astype(np.float32) / 32768.0
     return float(np.sqrt(np.mean(np.square(audio_float))))
+
+
+def _interval_overlap(a0: int, a1: int, b0: int, b1: int) -> int:
+    return max(0, min(a1, b1) - max(a0, b0))
+
+
+def _pack_cue_message(kind: str, cues: list[dict]) -> dict | None:
+    if not cues:
+        return None
+    text = normalize_text(" ".join((c["zh"] or c["en"]) for c in cues))
+    en = normalize_text(" ".join(c["en"] for c in cues))
+    return {"type": kind, "cues": cues, "text": text, "en": en}
+
+
+class CueWindowProcessor:
+    def __init__(self):
+        self.final_cues: list[dict] = []
+        self.pending: list[dict] = []
+        self.tts_starts: set[int] = set()
+        self.tts_queue: list[int] = []
+        self.finalized_until_ms: int = 0
+
+    def crop_window(self, window: np.ndarray, total_samples: int) -> tuple[np.ndarray, int]:
+        """裁掉已 final 的前缀，保留 200ms 上下文。裁完则返回空数组与原 origin。"""
+        window = np.asarray(window)
+        origin_samples = int(total_samples) - int(len(window))
+        finalized_samples = int(round(self.finalized_until_ms * TARGET_SR / 1000))
+        cut = finalized_samples - origin_samples - int(0.2 * TARGET_SR)
+        if cut < 0:
+            cut = 0
+        elif cut > len(window):
+            cut = len(window)
+        if cut >= len(window):
+            return np.empty(0, dtype=window.dtype), origin_samples
+        return window[cut:].copy(), origin_samples + cut
+
+    def _covered_ms(self, start_ms: int, end_ms: int) -> int:
+        spans: list[tuple[int, int]] = []
+        for prev in self.final_cues:
+            lo = max(start_ms, int(prev["start_ms"]))
+            hi = min(end_ms, int(prev["end_ms"]))
+            if hi > lo:
+                spans.append((lo, hi))
+        if not spans:
+            return 0
+        spans.sort()
+        total = 0
+        cur_lo, cur_hi = spans[0]
+        for lo, hi in spans[1:]:
+            if lo <= cur_hi:
+                cur_hi = max(cur_hi, hi)
+            else:
+                total += cur_hi - cur_lo
+                cur_lo, cur_hi = lo, hi
+        total += cur_hi - cur_lo
+        return total
+
+    def _clamp_new(self, cue: dict) -> dict | None:
+        start_ms = int(cue["start_ms"])
+        end_ms = int(cue["end_ms"])
+        if end_ms <= start_ms:
+            end_ms = start_ms + 1
+        duration = end_ms - start_ms
+        if duration > 0 and self._covered_ms(start_ms, end_ms) * 2 >= duration:
+            return None
+        limit = self.finalized_until_ms - MAX_CUE_OVERLAP_MS
+        if start_ms < limit:
+            start_ms = limit
+        for prev in self.final_cues:
+            prev_end = int(prev["end_ms"])
+            overlap = _interval_overlap(start_ms, end_ms, int(prev["start_ms"]), prev_end)
+            if overlap > MAX_CUE_OVERLAP_MS:
+                start_ms = max(start_ms, prev_end - MAX_CUE_OVERLAP_MS)
+        if end_ms - start_ms < _MIN_CUE_MS:
+            return None
+        if start_ms in self.tts_starts:
+            return None
+        return {
+            "start_ms": int(start_ms),
+            "end_ms": int(end_ms),
+            "en": cue["en"],
+            "zh": cue["zh"],
+        }
+
+    def _commit_final(self, cue: dict) -> dict | None:
+        clamped = self._clamp_new(cue)
+        if clamped is None:
+            return None
+        start_ms = int(clamped["start_ms"])
+        if start_ms in self.tts_starts:
+            return None
+        self.final_cues.append(clamped)
+        self.finalized_until_ms = max(self.finalized_until_ms, int(clamped["end_ms"]))
+        self.tts_starts.add(start_ms)
+        self.tts_queue.append(start_ms)
+        return clamped
+
+    def handle_transcription(
+        self,
+        segments,
+        origin_samples: int,
+        total_samples: int,
+        translate_fn,
+        force_final: bool,
+        audio_for_rms=None,
+    ) -> list[dict]:
+        if audio_for_rms is not None and frame_rms(audio_for_rms) < SILENCE_RMS_THRESHOLD:
+            if force_final:
+                return self.finalize_pending()
+            return []
+
+        origin_ms = int(round(int(origin_samples) * 1000 / TARGET_SR))
+        translations: dict[str, str] = {}
+        raw: list[dict] = []
+        for seg in segments or []:
+            start_ms = origin_ms + int(round(float(seg["start"]) * 1000))
+            end_ms = origin_ms + int(round(float(seg["end"]) * 1000))
+            if end_ms <= start_ms:
+                end_ms = start_ms + 1
+            en = normalize_text(seg.get("text") or "")
+            if not en:
+                continue
+            if en not in translations:
+                zh = translate_fn(en)
+                translations[en] = zh if zh is not None else ""
+            raw.append({
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "en": en,
+                "zh": translations[en],
+            })
+        raw.sort(key=lambda c: (c["start_ms"], c["end_ms"]))
+
+        audio_end_ms = int(round(int(total_samples) * 1000 / TARGET_SR))
+        stable_before = audio_end_ms - STABLE_MARGIN_MS
+        finals: list[dict] = []
+        partials: list[dict] = []
+        for cue in raw:
+            clamped = self._clamp_new(cue)
+            if clamped is None:
+                continue
+            stable = force_final or clamped["end_ms"] <= stable_before
+            if stable:
+                committed = self._commit_final(clamped)
+                if committed is not None:
+                    finals.append(committed)
+            else:
+                partials.append(clamped)
+
+        messages: list[dict] = []
+        partial_msg = None if force_final else _pack_cue_message("partial", partials)
+        final_msg = _pack_cue_message("final", finals)
+        if partial_msg is not None:
+            messages.append(partial_msg)
+        if final_msg is not None:
+            messages.append(final_msg)
+        if force_final:
+            messages.extend(self.finalize_pending())
+        else:
+            self.pending = partials
+        return messages
+
+    def finalize_pending(self) -> list[dict]:
+        committed: list[dict] = []
+        for cue in self.pending:
+            result = self._commit_final(cue)
+            if result is not None:
+                committed.append(result)
+        self.pending = []
+        msg = _pack_cue_message("final", committed)
+        return [msg] if msg is not None else []
+
+
+@dataclass
+class StreamingCueSession:
+    client_sr: int = TARGET_SR
+    audio_buffer: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int16))
+    samples_since_emit: int = 0
+    silence_duration_sec: float = 0.0
+    total_samples: int = 0
+    processor: CueWindowProcessor = field(default_factory=CueWindowProcessor)
+    inference_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=1))
+
+    def feed(self, audio: np.ndarray) -> list[tuple]:
+        """累计样本并按步长/静音产出 (window, total_samples, force_final)。不调用 ASR。"""
+        audio = np.asarray(audio)
+        n = int(len(audio))
+        self.total_samples += n
+        self.audio_buffer = append_audio(self.audio_buffer, audio)
+        self.samples_since_emit += n
+
+        duration_sec = n / TARGET_SR
+        if frame_rms(audio) < SILENCE_RMS_THRESHOLD:
+            self.silence_duration_sec += duration_sec
+        else:
+            self.silence_duration_sec = 0.0
+
+        items: list[tuple] = []
+        if (
+            self.audio_buffer.size >= MIN_WINDOW_SAMPLES
+            and self.samples_since_emit >= EMIT_STEP_SAMPLES
+        ):
+            items.append((latest_window(self.audio_buffer), self.total_samples, False))
+            self.samples_since_emit = 0
+        if self.silence_duration_sec >= SILENCE_FINALIZE_SEC:
+            items.append((latest_window(self.audio_buffer), self.total_samples, True))
+            self.silence_duration_sec = 0.0
+        return items
+
+    def end_of_stream_item(self):
+        if self.audio_buffer.size == 0:
+            return None
+        return (latest_window(self.audio_buffer), self.total_samples, True)
+
+    def process_item(self, window, total_samples, force_final, transcribe_fn, translate_fn) -> list[dict]:
+        cropped, origin = self.processor.crop_window(window, total_samples)
+        if cropped.size == 0 or frame_rms(cropped) < SILENCE_RMS_THRESHOLD:
+            segments = []
+        else:
+            origin_sec = origin / TARGET_SR
+            segments = transcribe_fn(cropped, TARGET_SR, origin_sec)
+        return self.processor.handle_transcription(
+            segments,
+            origin,
+            total_samples,
+            translate_fn,
+            force_final,
+            cropped,
+        )
+
+
+def run_offline_stream(
+    audio_int16: np.ndarray,
+    transcribe_fn,
+    translate_fn,
+    chunk_samples: int | None = None,
+):
+    """按块回放整段音频，返回 (session, messages)。"""
+    if chunk_samples is None:
+        chunk_samples = int(TARGET_SR * 0.25)
+    session = StreamingCueSession()
+    audio_int16 = np.asarray(audio_int16)
+    items: list[tuple] = []
+    n = int(len(audio_int16))
+    offset = 0
+    while offset < n:
+        items.extend(session.feed(audio_int16[offset:offset + chunk_samples]))
+        offset += chunk_samples
+    eos = session.end_of_stream_item()
+    if eos is not None:
+        items.append(eos)
+    messages: list[dict] = []
+    for window, total_samples, force_final in items:
+        messages.extend(
+            session.process_item(window, total_samples, force_final, transcribe_fn, translate_fn)
+        )
+    messages.extend(session.processor.finalize_pending())
+    return session, messages
+
+
+def _enqueue_work(session: StreamingCueSession, item):
+    """队列 maxsize=1。丢掉旧项时，若旧项是收尾而新项不是，则把新项升级为 force_final。"""
+    if session.inference_queue.full():
+        try:
+            old = session.inference_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            old = None
+        if (
+            item is not None
+            and old is not None
+            and old[2]
+            and not item[2]
+        ):
+            item = (item[0], item[1], True)
+    session.inference_queue.put_nowait(item)
 
 
 def get_asr() -> ASREngine:
@@ -261,9 +528,9 @@ def health():
     return {"status": "ok"}
 
 
-async def send_caption(ws: WebSocket, caption_type: str, en_text: str, zh_text: str):
+async def _send_ws_json(ws: WebSocket, payload: dict):
     try:
-        await ws.send_json({"type": caption_type, "text": zh_text, "en": en_text})
+        await ws.send_json(payload)
     except (RuntimeError, Exception) as e:
         if "websocket" in str(e).lower() or "close" in str(e).lower():
             logger.debug("WebSocket 已关闭，跳过发送: %s", e)
@@ -271,49 +538,34 @@ async def send_caption(ws: WebSocket, caption_type: str, en_text: str, zh_text: 
             raise
 
 
-async def maybe_finalize(ws: WebSocket, state: StreamState):
-    if state.last_partial_en and state.last_partial_en != state.last_final_en:
-        state.last_final_en = state.last_partial_en
-        await send_caption(ws, "final", state.last_partial_en, state.last_partial_zh)
-    state.last_partial_en = ""
-    state.last_partial_zh = ""
-
-
-def enqueue_window(state: StreamState):
-    window = latest_window(state.audio_buffer)
-    if state.inference_queue.full():
-        try:
-            state.inference_queue.get_nowait()
-        except asyncio.QueueEmpty:
-            pass
-    state.inference_queue.put_nowait(window)
-
-
-async def inference_worker(ws: WebSocket, state: StreamState):
+async def inference_worker(ws: WebSocket, session: StreamingCueSession):
     loop = asyncio.get_running_loop()
 
     while True:
-        window = await state.inference_queue.get()
-        if window is None:
+        item = await session.inference_queue.get()
+        if item is None:
+            for msg in session.processor.finalize_pending():
+                await _send_ws_json(ws, msg)
             break
 
-        def _transcribe() -> str:
-            return normalize_text(get_asr().transcribe_audio(window, TARGET_SR))
+        window, total_samples, force_final = item
 
-        en_text = await loop.run_in_executor(None, _transcribe)
-        if not en_text:
-            continue
-        if en_text == state.last_partial_en or en_text == state.last_final_en:
-            continue
+        def _run(window=window, total_samples=total_samples, force_final=force_final):
+            return session.process_item(
+                window,
+                total_samples,
+                force_final,
+                lambda audio, sr, origin_sec: get_asr().transcribe_segments(audio, sr),
+                lambda en: get_translator().translate(en),
+            )
 
-        zh_text = await loop.run_in_executor(None, lambda t=en_text: get_translator().translate(t))
-        state.last_partial_en = en_text
-        state.last_partial_zh = zh_text
-        await send_caption(ws, "partial", en_text, zh_text)
-        logger.info("partial en: %s -> zh: %s", en_text[:50], zh_text[:50])
+        messages = await loop.run_in_executor(None, _run)
+        for msg in messages:
+            await _send_ws_json(ws, msg)
+            logger.info("%s en: %s -> zh: %s", msg["type"], msg["en"][:50], msg["text"][:50])
 
 
-async def handle_text_message(ws: WebSocket, state: StreamState, text: str):
+async def handle_text_message(ws: WebSocket, session: StreamingCueSession, text: str):
     payload = json.loads(text)
     if payload.get("type") != "config":
         return
@@ -322,9 +574,9 @@ async def handle_text_message(ws: WebSocket, state: StreamState, text: str):
     if sample_rate <= 0:
         raise ValueError(f"Invalid sample rate from client: {sample_rate}")
 
-    state.client_sr = sample_rate
+    session.client_sr = sample_rate
     await ws.send_json(
-        {"type": "ready", "sampleRate": state.client_sr, "targetSampleRate": TARGET_SR}
+        {"type": "ready", "sampleRate": session.client_sr, "targetSampleRate": TARGET_SR}
     )
 
 
@@ -332,8 +584,8 @@ async def handle_text_message(ws: WebSocket, state: StreamState, text: str):
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     _connected_ws.add(ws)
-    state = StreamState()
-    worker = asyncio.create_task(inference_worker(ws, state))
+    session = StreamingCueSession()
+    worker = asyncio.create_task(inference_worker(ws, session))
 
     try:
         while True:
@@ -343,7 +595,7 @@ async def websocket_endpoint(ws: WebSocket):
 
             text = message.get("text")
             if text is not None:
-                await handle_text_message(ws, state, text)
+                await handle_text_message(ws, session, text)
                 continue
 
             chunk_bytes = message.get("bytes")
@@ -353,28 +605,11 @@ async def websocket_endpoint(ws: WebSocket):
             audio = np.frombuffer(chunk_bytes, dtype=np.int16)
             if audio.size == 0:
                 continue
-            if state.client_sr != TARGET_SR:
-                audio = resample_to_16k(audio, state.client_sr)
+            if session.client_sr != TARGET_SR:
+                audio = resample_to_16k(audio, session.client_sr)
 
-            state.audio_buffer = append_audio(state.audio_buffer, audio)
-            state.samples_since_emit += audio.size
-
-            duration_sec = audio.size / TARGET_SR
-            if frame_rms(audio) < SILENCE_RMS_THRESHOLD:
-                state.silence_duration_sec += duration_sec
-            else:
-                state.silence_duration_sec = 0.0
-
-            if (
-                state.audio_buffer.size >= MIN_WINDOW_SAMPLES
-                and state.samples_since_emit >= EMIT_STEP_SAMPLES
-            ):
-                enqueue_window(state)
-                state.samples_since_emit = 0
-
-            if state.silence_duration_sec >= SILENCE_FINALIZE_SEC:
-                await maybe_finalize(ws, state)
-                state.silence_duration_sec = 0.0
+            for item in session.feed(audio):
+                _enqueue_work(session, item)
 
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected")
@@ -387,16 +622,12 @@ async def websocket_endpoint(ws: WebSocket):
     finally:
         _connected_ws.discard(ws)
         try:
-            await maybe_finalize(ws, state)
-        except Exception:
-            pass
-        try:
-            if state.inference_queue.full():
+            if session.inference_queue.full():
                 try:
-                    state.inference_queue.get_nowait()
+                    session.inference_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     pass
-            state.inference_queue.put_nowait(None)
+            session.inference_queue.put_nowait(None)
         except Exception:
             pass
         await worker
