@@ -14,6 +14,10 @@ let stopCaptureFn = null;
 let accumulatedChunks = [];
 let isCapturing = false;
 let mode = "realtime"; // "realtime" | "batch"
+let cues = [];
+let enqueuedCueStarts = new Set();
+let captureOriginSec = null;
+let cueTimer = null;
 
 function applyOverlayStyle() {
   if (!overlay) return;
@@ -144,6 +148,137 @@ function renderSubtitle() {
   showSubtitle(text);
 }
 
+function resetCueTimeline() {
+  if (cueTimer) {
+    clearInterval(cueTimer);
+    cueTimer = null;
+  }
+  cues = [];
+  enqueuedCueStarts = new Set();
+  captureOriginSec = null;
+}
+
+function startCueTimer() {
+  if (cueTimer) {
+    clearInterval(cueTimer);
+    cueTimer = null;
+  }
+  cueTimer = setInterval(() => renderActiveCue(true), 200);
+}
+
+function upsertCue(raw, isFinal) {
+  if (!raw || !Number.isFinite(raw.start_ms)) return null;
+  const startMs = raw.start_ms;
+  let cue = null;
+  for (let i = 0; i < cues.length; i++) {
+    if (cues[i].start_ms === startMs) {
+      cue = cues[i];
+      break;
+    }
+  }
+  if (cue) {
+    if (Number.isFinite(raw.end_ms)) cue.end_ms = raw.end_ms;
+    if (typeof raw.en === "string") cue.en = raw.en;
+    if (typeof raw.zh === "string") cue.zh = raw.zh;
+    if (isFinal) cue.final = true;
+    return cue;
+  }
+  cue = {
+    start_ms: startMs,
+    end_ms: Number.isFinite(raw.end_ms) ? raw.end_ms : startMs,
+    en: typeof raw.en === "string" ? raw.en : "",
+    zh: typeof raw.zh === "string" ? raw.zh : "",
+    final: !!isFinal,
+  };
+  let at = cues.length;
+  for (let i = 0; i < cues.length; i++) {
+    if (cues[i].start_ms > startMs) {
+      at = i;
+      break;
+    }
+  }
+  cues.splice(at, 0, cue);
+  return cue;
+}
+
+function ingestCues(list, isFinal, baseUrl) {
+  const pendingTts = [];
+  for (let i = 0; i < list.length; i++) {
+    const cue = upsertCue(list[i], isFinal);
+    if (cue && isFinal) pendingTts.push(cue);
+  }
+  pendingTts.sort((a, b) => a.start_ms - b.start_ms);
+  for (let i = 0; i < pendingTts.length; i++) enqueueFinalCue(pendingTts[i], baseUrl);
+}
+
+function enqueueFinalCue(cue, baseUrl) {
+  if (!cue || !cue.final) return;
+  if (enqueuedCueStarts.has(cue.start_ms)) return;
+  const text = cue.zh || cue.en;
+  if (!text) return;
+  enqueuedCueStarts.add(cue.start_ms);
+  enqueueTTS(text, baseUrl);
+}
+
+function getPlayheadMs() {
+  const video = getVideoElement();
+  if (!video || !Number.isFinite(video.currentTime) || !Number.isFinite(captureOriginSec)) return null;
+  return (video.currentTime - captureOriginSec) * 1000;
+}
+
+function selectActiveCue(playheadMs) {
+  if (cues.length === 0) return null;
+  if (playheadMs == null || !Number.isFinite(playheadMs)) {
+    for (let i = cues.length - 1; i >= 0; i--) {
+      if (cues[i].final) return cues[i];
+    }
+    return cues[cues.length - 1];
+  }
+  let active = null;
+  for (let i = 0; i < cues.length; i++) {
+    const cue = cues[i];
+    if (playheadMs >= cue.start_ms && playheadMs < cue.end_ms) active = cue;
+  }
+  if (active) return active;
+  for (let i = cues.length - 1; i >= 0; i--) {
+    if (cues[i].start_ms <= playheadMs) return cues[i];
+  }
+  return cues[0];
+}
+
+function overlayShowsCue(cue) {
+  if (!overlay || overlay.classList.contains("hidden")) return false;
+  const en = cue.en || "";
+  const zh = cue.zh || "";
+  if (en && zh) {
+    const zhNode = overlay.querySelector("p.zh");
+    const enNode = overlay.querySelector("p.en");
+    return !!zhNode && !!enNode && zhNode.textContent === zh && enNode.textContent === en;
+  }
+  if (overlay.classList.contains("transcript-content")) return false;
+  return overlay.textContent === (zh || en);
+}
+
+function paintCue(cue) {
+  const en = cue.en || "";
+  const zh = cue.zh || "";
+  if (en && zh) {
+    showTranscript(en, zh);
+    if (overlay) overlay.classList.remove("error");
+  } else {
+    showSubtitle(zh || en);
+  }
+}
+
+function renderActiveCue(fromTick) {
+  if (!overlayConfig.showSubtitle || cues.length === 0) return;
+  if (fromTick && overlay && overlay.classList.contains("error")) return;
+  const cue = selectActiveCue(getPlayheadMs());
+  if (!cue) return;
+  if (fromTick && overlayShowsCue(cue)) return;
+  paintCue(cue);
+}
+
 function getVideoElement() {
   const videos = document.querySelectorAll("video");
   for (const v of videos) {
@@ -196,6 +331,8 @@ function getAccumulatedAudio() {
 
 async function startCaptureStreaming(useDisplayMedia = false) {
   const stream = useDisplayMedia ? await captureFromDisplay() : await captureFromVideo();
+  const video = getVideoElement();
+  const originSec = video && Number.isFinite(video.currentTime) ? video.currentTime : null;
   const audioCtx = createResampler();
   await audioCtx.resume();
   const src = audioCtx.createMediaStreamSource(stream);
@@ -220,6 +357,7 @@ async function startCaptureStreaming(useDisplayMedia = false) {
   src.connect(scriptNode);
   scriptNode.connect(silentSink);
   silentSink.connect(audioCtx.destination);
+  captureOriginSec = originSec;
 
   const interval = setInterval(() => {
     if (chunks.length === 0) return;
@@ -291,6 +429,7 @@ async function startRealtime(wsUrl) {
     stopCaptureFn = null;
   }
   resetSubtitleState();
+  resetCueTimeline();
 
   await new Promise((resolve, reject) => {
     let settled = false;
@@ -322,9 +461,12 @@ async function startRealtime(wsUrl) {
         }
         if (overlayConfig.showSubtitle) {
           ensureOverlay().classList.remove("hidden");
-          pendingSubtitle = "翻译中...";
-          renderSubtitle();
+          if (cues.length === 0) {
+            pendingSubtitle = "翻译中...";
+            renderSubtitle();
+          }
         }
+        startCueTimer();
         settle(resolve);
       } catch (err) {
         showSubtitle("无法捕获音频: " + (err?.message || err), true);
@@ -334,26 +476,25 @@ async function startRealtime(wsUrl) {
     };
 
     ws.onmessage = (ev) => {
+      if (mode !== "realtime") return;
       if (typeof ev.data !== "string") return;
       try {
         const msg = JSON.parse(ev.data);
         const baseUrl = (overlayConfig.wsUrl || "").replace(/^ws/, "http").replace(/\/ws$/, "");
-        if (msg.type === "partial") {
-          pendingSubtitle = msg.text || "";
-          renderSubtitle();
-        } else if (msg.type === "final") {
-          stableSubtitle = msg.text || stableSubtitle;
-          pendingSubtitle = "";
-          renderSubtitle();
-          if (msg.text) enqueueTTS(msg.text, baseUrl);
+        if (msg.type === "partial" || msg.type === "final") {
+          if (Array.isArray(msg.cues)) {
+            ingestCues(msg.cues, msg.type === "final", baseUrl);
+            renderActiveCue(false);
+          } else {
+            showSubtitle(msg.text || "");
+            if (msg.type === "final" && msg.text) enqueueTTS(msg.text, baseUrl);
+          }
         } else if (msg.type === "subtitle" && msg.text) {
-          stableSubtitle = msg.text;
-          pendingSubtitle = "";
-          renderSubtitle();
+          showSubtitle(msg.text);
           enqueueTTS(msg.text, baseUrl);
         } else if (msg.type === "model_ready") {
           pendingSubtitle = "模型已就绪";
-          renderSubtitle();
+          if (cues.length === 0) showSubtitle(pendingSubtitle);
         } else if (msg.type === "error") {
           showSubtitle("错误: " + msg.message, true);
         }
@@ -376,6 +517,7 @@ async function startRealtime(wsUrl) {
 }
 
 async function startBatch(wsUrl) {
+  resetCueTimeline();
   if (stopCaptureFn) {
     stopCaptureFn();
     stopCaptureFn = null;
@@ -457,6 +599,7 @@ function stop() {
   accumulatedChunks = [];
   isCapturing = false;
   resetSubtitleState();
+  resetCueTimeline();
   hideOverlay();
 }
 
